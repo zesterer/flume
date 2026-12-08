@@ -51,6 +51,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Weak,
     },
+    task::Waker,
     thread,
     time::{Duration, Instant},
 };
@@ -333,6 +334,8 @@ impl<T, S: ?Sized + Signal> Hook<T, S> {
         &self.1
     }
 
+    // Kept for API compatibility; channel paths use `Signal::fire_deferred`.
+    #[allow(dead_code)]
     pub fn fire_nothing(&self) -> bool {
         self.signal().fire()
     }
@@ -461,9 +464,14 @@ impl<T> Chan<T> {
         }
     }
 
-    fn try_wake_receiver_if_pending(&mut self) {
+    fn try_wake_receiver_if_pending(&mut self, wakers: &mut Vec<Waker>) {
         if !self.queue.is_empty() {
-            while Some(false) == self.waiting.pop_front().map(|s| s.fire_nothing()) {}
+            while Some(false)
+                == self
+                    .waiting
+                    .pop_front()
+                    .map(|s| s.signal().fire_deferred(wakers))
+            {}
         }
     }
 }
@@ -497,6 +505,7 @@ impl<T> Shared<T> {
         do_block: impl FnOnce(Arc<Hook<T, S>>) -> R,
     ) -> R {
         let mut chan = wait_lock(&self.chan);
+        let mut wakers = Vec::new();
 
         if self.is_disconnected() {
             Err(TrySendTimeoutError::Disconnected(msg)).into()
@@ -514,7 +523,7 @@ impl<T> Shared<T> {
                         break;
                     }
                     Some((Some(m), signal)) => {
-                        if signal.fire() {
+                        if signal.fire_deferred(&mut wakers) {
                             // Was async and a stream, so didn't acquire the message. Wake another
                             // receiver, and do not yet push the message.
                             msg.replace(m);
@@ -523,18 +532,20 @@ impl<T> Shared<T> {
                             // Was async and not a stream, so it did acquire the message. Push the
                             // message to the queue for it to be received.
                             chan.queue.push_back(m);
-                            drop(chan);
                             break;
                         }
                     }
                     Some((None, signal)) => {
-                        drop(chan);
-                        signal.fire();
+                        signal.fire_deferred(&mut wakers);
                         break; // Was sync, so it has acquired the message
                     }
                 }
             }
 
+            drop(chan);
+            for waker in wakers {
+                waker.wake();
+            }
             Ok(()).into()
         } else if chan
             .sending

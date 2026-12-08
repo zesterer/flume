@@ -294,7 +294,12 @@ impl<'a, T> Selector<'a, T> {
                             .2
                             .load(Ordering::SeqCst)
                     {
-                        wait_lock(&self.receiver.shared.chan).try_wake_receiver_if_pending();
+                        let mut wakers = Vec::new();
+                        wait_lock(&self.receiver.shared.chan)
+                            .try_wake_receiver_if_pending(&mut wakers);
+                        for waker in wakers {
+                            waker.wake();
+                        }
                     }
                 }
             }
