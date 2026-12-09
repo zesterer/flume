@@ -11,11 +11,9 @@ pub trait Signal: Send + Sync + 'static {
     /// is fired, otherwise a wakeup could be missed, leading to a lost message until one is eagerly
     /// grabbed by a receiver.
     fn fire(&self) -> bool;
-    /// Fire the signal while deferring any user-code wakeup.
-    ///
-    /// The default implementation preserves the old behaviour. Signals that
-    /// invoke a [`Waker`] override this to push the waker into `wakers`
-    /// instead, so the caller can release its lock before waking it.
+    /// Mark the waiter for notification, returning whether it is a stream.
+    /// Async signals collect a waker to wake after the caller releases the channel
+    /// lock; the default notifies immediately.
     fn fire_deferred(&self, _wakers: &mut Vec<Waker>) -> bool {
         self.fire()
     }

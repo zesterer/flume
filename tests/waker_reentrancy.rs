@@ -1,3 +1,5 @@
+#![cfg(all(feature = "async", not(target_os = "unknown")))]
+
 use flume::Receiver;
 use std::future::Future;
 use std::sync::Arc;
