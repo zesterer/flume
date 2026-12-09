@@ -39,6 +39,12 @@ impl Signal for AsyncSignal {
         self.stream
     }
 
+    fn fire_deferred(&self, wakers: &mut Vec<Waker>) -> bool {
+        self.woken.store(true, Ordering::SeqCst);
+        wakers.push(self.waker.lock().clone());
+        self.stream
+    }
+
     fn as_any(&self) -> &(dyn Any + 'static) {
         self
     }
@@ -404,6 +410,7 @@ impl<'a, T> RecvFut<'a, T> {
             // We'd like to use `Arc::ptr_eq` here but it doesn't seem to work consistently with wide pointers?
             chan.waiting
                 .retain(|s| s.signal().as_ptr() != hook.signal().as_ptr());
+            let mut wakers = Vec::new();
             if hook
                 .signal()
                 .as_any()
@@ -413,8 +420,13 @@ impl<'a, T> RecvFut<'a, T> {
                 .load(Ordering::SeqCst)
             {
                 // If this signal has been fired, but we're being dropped (and so not listening to it),
-                // pass the signal on to another receiver
-                chan.try_wake_receiver_if_pending();
+                // pass the signal on to another receiver. Release the channel lock before running the
+                // wakers: a waker may call back into the channel.
+                chan.try_wake_receiver_if_pending(&mut wakers);
+            }
+            drop(chan);
+            for waker in wakers {
+                waker.wake();
             }
         }
     }

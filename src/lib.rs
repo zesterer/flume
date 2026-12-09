@@ -51,6 +51,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Weak,
     },
+    task::Waker,
     thread,
     time::{Duration, Instant},
 };
@@ -332,10 +333,6 @@ impl<T, S: ?Sized + Signal> Hook<T, S> {
     pub fn signal(&self) -> &S {
         &self.1
     }
-
-    pub fn fire_nothing(&self) -> bool {
-        self.signal().fire()
-    }
 }
 
 impl<T> Hook<T, SyncSignal> {
@@ -461,9 +458,14 @@ impl<T> Chan<T> {
         }
     }
 
-    fn try_wake_receiver_if_pending(&mut self) {
+    fn try_wake_receiver_if_pending(&mut self, wakers: &mut Vec<Waker>) {
         if !self.queue.is_empty() {
-            while Some(false) == self.waiting.pop_front().map(|s| s.fire_nothing()) {}
+            while Some(false)
+                == self
+                    .waiting
+                    .pop_front()
+                    .map(|s| s.signal().fire_deferred(wakers))
+            {}
         }
     }
 }
@@ -501,40 +503,38 @@ impl<T> Shared<T> {
         if self.is_disconnected() {
             Err(TrySendTimeoutError::Disconnected(msg)).into()
         } else if !chan.waiting.is_empty() {
-            let mut msg = Some(msg);
+            let mut msg = msg;
+            let mut wakers = Vec::new();
 
             loop {
-                let slot = chan.waiting.pop_front();
-                match slot.as_ref().map(|r| r.fire_send(msg.take().unwrap())) {
-                    // No more waiting receivers and msg in queue, so break out of the loop
-                    None if msg.is_none() => break,
-                    // No more waiting receivers, so add msg to queue and break out of the loop
-                    None => {
-                        chan.queue.push_back(msg.unwrap());
+                let Some(waiter) = chan.waiting.pop_front() else {
+                    chan.queue.push_back(msg);
+                    drop(chan);
+                    break;
+                };
+
+                match waiter.fire_send(msg) {
+                    (Some(m), signal) if signal.fire_deferred(&mut wakers) => {
+                        // A stream doesn't claim the message. Notify the next waiter too.
+                        msg = m;
+                    }
+                    (Some(m), _) => {
+                        chan.queue.push_back(m);
+                        drop(chan);
                         break;
                     }
-                    Some((Some(m), signal)) => {
-                        if signal.fire() {
-                            // Was async and a stream, so didn't acquire the message. Wake another
-                            // receiver, and do not yet push the message.
-                            msg.replace(m);
-                            continue;
-                        } else {
-                            // Was async and not a stream, so it did acquire the message. Push the
-                            // message to the queue for it to be received.
-                            chan.queue.push_back(m);
-                            drop(chan);
-                            break;
-                        }
-                    }
-                    Some((None, signal)) => {
+                    (None, signal) => {
+                        // The synchronous receiver already has the message in its slot.
                         drop(chan);
                         signal.fire();
-                        break; // Was sync, so it has acquired the message
+                        break;
                     }
                 }
             }
 
+            for waker in wakers {
+                waker.wake();
+            }
             Ok(()).into()
         } else if chan
             .sending
@@ -1241,4 +1241,45 @@ pub fn bounded<T>(cap: usize) -> (Sender<T>, Receiver<T>) {
         },
         Receiver { shared },
     )
+}
+
+#[test]
+fn synchronous_handoff_notifies_after_unlocking() {
+    struct HandoffSignal {
+        shared: Arc<Shared<u8>>,
+        fired: AtomicBool,
+    }
+
+    impl Signal for HandoffSignal {
+        fn fire(&self) -> bool {
+            #[cfg(not(feature = "spin"))]
+            assert!(self.shared.chan.try_lock().is_ok());
+            #[cfg(feature = "spin")]
+            assert!(self.shared.chan.try_lock().is_some());
+            self.fired.store(true, Ordering::SeqCst);
+            false
+        }
+
+        fn as_any(&self) -> &(dyn std::any::Any + 'static) {
+            self
+        }
+
+        fn as_ptr(&self) -> *const () {
+            self as *const _ as *const ()
+        }
+    }
+
+    let shared = Arc::new(Shared::new(Some(0)));
+    let hook = Hook::slot(
+        None,
+        HandoffSignal {
+            shared: Arc::clone(&shared),
+            fired: AtomicBool::new(false),
+        },
+    );
+    wait_lock(&shared.chan).waiting.push_back(hook.clone());
+
+    assert!(shared.send_sync(42, None).is_ok());
+    assert!(hook.signal().fired.load(Ordering::SeqCst));
+    assert_eq!(hook.try_take(), Some(42));
 }

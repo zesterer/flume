@@ -1,5 +1,6 @@
 use std::{
     any::Any,
+    task::Waker,
     thread::{self, Thread},
     time::Duration,
 };
@@ -10,6 +11,12 @@ pub trait Signal: Send + Sync + 'static {
     /// is fired, otherwise a wakeup could be missed, leading to a lost message until one is eagerly
     /// grabbed by a receiver.
     fn fire(&self) -> bool;
+    /// Mark the waiter for notification, returning whether it is a stream.
+    /// Async signals collect a waker to wake after the caller releases the channel
+    /// lock; the default notifies immediately.
+    fn fire_deferred(&self, _wakers: &mut Vec<Waker>) -> bool {
+        self.fire()
+    }
     fn as_any(&self) -> &(dyn Any + 'static);
     fn as_ptr(&self) -> *const ();
 }
