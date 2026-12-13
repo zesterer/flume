@@ -442,6 +442,9 @@ struct Chan<T> {
     sending: Option<(usize, SignalVec<T>)>,
     queue: VecDeque<T>,
     waiting: SignalVec<T>,
+    // Sinks waiting in `poll_ready` for capacity (or a waiting receiver, on a
+    // rendezvous channel) before they have an item to send.
+    ready_waiting: SignalVec<T>,
 }
 
 impl<T> Chan<T> {
@@ -458,6 +461,12 @@ impl<T> Chan<T> {
                     break;
                 }
             }
+        }
+    }
+
+    fn wake_send_ready(&mut self) {
+        for hook in self.ready_waiting.drain(..) {
+            hook.signal().fire();
         }
     }
 
@@ -482,6 +491,7 @@ impl<T> Shared<T> {
                 sending: cap.map(|cap| (cap, VecDeque::new())),
                 queue: VecDeque::new(),
                 waiting: VecDeque::new(),
+                ready_waiting: VecDeque::new(),
             }),
             disconnected: AtomicBool::new(false),
             sender_count: AtomicUsize::new(1),
@@ -615,6 +625,8 @@ impl<T> Shared<T> {
         chan.pull_pending(true);
 
         if let Some(msg) = chan.queue.pop_front() {
+            // A slot just freed up, so sinks waiting for capacity may proceed.
+            chan.wake_send_ready();
             drop(chan);
             Ok(msg).into()
         } else if self.is_disconnected() {
@@ -623,6 +635,8 @@ impl<T> Shared<T> {
         } else if should_block {
             let hook = make_signal();
             chan.waiting.push_back(hook.clone());
+            // A waiting receiver makes a rendezvous channel ready to send on.
+            chan.wake_send_ready();
             drop(chan);
 
             do_block(hook)
@@ -688,6 +702,7 @@ impl<T> Shared<T> {
         chan.waiting.iter().for_each(|hook| {
             hook.signal().fire();
         });
+        chan.wake_send_ready();
     }
 
     fn is_disconnected(&self) -> bool {
@@ -993,6 +1008,7 @@ impl<T> Receiver<T> {
         let mut chan = wait_lock(&self.shared.chan);
         chan.pull_pending(false);
         let queue = std::mem::take(&mut chan.queue);
+        chan.wake_send_ready();
 
         Drain {
             queue,
