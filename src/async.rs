@@ -137,6 +137,8 @@ impl<T> Sender<T> {
 enum SendState<T> {
     NotYetSent(T),
     QueuedItem(Arc<Hook<T, AsyncSignal>>),
+    // A sink waiting in `poll_ready` for capacity, with no item yet.
+    ReadyWaiting(Arc<Hook<T, AsyncSignal>>),
 }
 
 /// A future that sends a value into a channel.
@@ -161,14 +163,76 @@ impl<'a, T> SendFut<'a, T> {
     /// Reset the hook, clearing it and removing it from the waiting sender's queue. This is called
     /// on drop and just before `start_send` in the `Sink` implementation.
     fn reset_hook(&mut self) {
-        if let Some(SendState::QueuedItem(hook)) = self.hook.take() {
-            let hook: Arc<Hook<T, dyn Signal>> = hook;
-            wait_lock(&self.sender.shared.chan)
-                .sending
-                .as_mut()
-                .unwrap()
-                .1
-                .retain(|s| s.signal().as_ptr() != hook.signal().as_ptr());
+        match self.hook.take() {
+            Some(SendState::QueuedItem(hook)) => {
+                let hook: Arc<Hook<T, dyn Signal>> = hook;
+                wait_lock(&self.sender.shared.chan)
+                    .sending
+                    .as_mut()
+                    .unwrap()
+                    .1
+                    .retain(|s| s.signal().as_ptr() != hook.signal().as_ptr());
+            }
+            Some(SendState::ReadyWaiting(hook)) => {
+                let hook: Arc<Hook<T, dyn Signal>> = hook;
+                wait_lock(&self.sender.shared.chan)
+                    .ready_waiting
+                    .retain(|s| s.signal().as_ptr() != hook.signal().as_ptr());
+            }
+            _ => {}
+        }
+    }
+
+    /// Poll whether the channel can accept an item right now, for `Sink::poll_ready`.
+    ///
+    /// Unlike polling the future itself, this must not report readiness while the
+    /// channel is full (or, on a rendezvous channel, while no receiver is waiting):
+    /// the caller is entitled to suspend here and be woken when capacity frees up,
+    /// a receiver arrives, or the channel disconnects.
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), SendError<T>>> {
+        match &self.hook {
+            // A buffered item still has to be flushed first.
+            Some(SendState::NotYetSent(_)) | Some(SendState::QueuedItem(_)) => {
+                Pin::new(self).poll(cx)
+            }
+            _ => {
+                let mut chan = wait_lock(&self.sender.shared.chan);
+                // Pull in any queued senders first so the queue length is current.
+                chan.pull_pending(false);
+
+                let ready = self.sender.shared.is_disconnected()
+                    || !chan.waiting.is_empty()
+                    || chan
+                        .sending
+                        .as_ref()
+                        .map(|(cap, _)| chan.queue.len() < *cap)
+                        .unwrap_or(true);
+
+                if ready {
+                    drop(chan);
+                    self.reset_hook();
+                    Poll::Ready(Ok(()))
+                } else {
+                    // Register (or update) our waker and wait to be woken.
+                    let hook = match self.hook.take() {
+                        Some(SendState::ReadyWaiting(hook)) => {
+                            // Update the waker without holding the channel lock:
+                            // it may wake the new waker immediately.
+                            drop(chan);
+                            hook.update_waker(cx.waker());
+                            hook
+                        }
+                        _ => {
+                            let hook = Hook::trigger(AsyncSignal::new(cx, false));
+                            let queued: Arc<Hook<T, dyn Signal>> = hook.clone();
+                            chan.ready_waiting.push_back(queued);
+                            hook
+                        }
+                    };
+                    self.hook = Some(SendState::ReadyWaiting(hook));
+                    Poll::Pending
+                }
+            }
         }
     }
 
@@ -311,7 +375,7 @@ impl<'a, T> Sink<T> for SendSink<'a, T> {
     type Error = SendError<T>;
 
     fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<Result<(), Self::Error>> {
-        Pin::new(&mut self.0).poll(cx)
+        self.0.poll_ready(cx)
     }
 
     fn start_send(mut self: Pin<&mut Self>, item: T) -> Result<(), Self::Error> {

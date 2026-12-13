@@ -276,3 +276,82 @@ fn spsc_single_threaded_value_ordering() {
         .unwrap();
     rt.block_on(test());
 }
+
+#[cfg(all(feature = "async", not(target_os = "unknown")))]
+#[test]
+fn sink_poll_ready_waits_for_capacity() {
+    use futures::Sink;
+    use std::pin::Pin;
+
+    fn counting_waker() -> (Arc<AtomicUsize>, Waker) {
+        let woken = Arc::new(AtomicUsize::new(0));
+        let woken_cloned = woken.clone();
+        let waker = waker_fn::waker_fn(move || {
+            woken.fetch_add(1, Ordering::SeqCst);
+        });
+        (woken_cloned, waker)
+    }
+
+    // A full bounded channel is not ready, and freeing a slot wakes the sink.
+    {
+        let (tx, rx) = flume::bounded(1);
+        tx.send(1).unwrap();
+        let mut sink = tx.sink();
+        let (woken, waker) = counting_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        assert_eq!(Pin::new(&mut sink).poll_ready(&mut cx), Poll::Pending);
+        assert_eq!(rx.recv(), Ok(1));
+        assert_eq!(woken.load(Ordering::SeqCst), 1);
+        assert_eq!(Pin::new(&mut sink).poll_ready(&mut cx), Poll::Ready(Ok(())));
+        Pin::new(&mut sink).start_send(2).unwrap();
+        assert_eq!(Pin::new(&mut sink).poll_flush(&mut cx), Poll::Ready(Ok(())));
+        assert_eq!(rx.recv(), Ok(2));
+    }
+
+    // A rendezvous channel is not ready until a receiver is waiting.
+    {
+        let (tx, rx) = flume::bounded(0);
+        let mut sink = tx.sink();
+        let (woken, waker) = counting_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        assert_eq!(Pin::new(&mut sink).poll_ready(&mut cx), Poll::Pending);
+
+        let recv_fut = rx.recv_async();
+        futures::pin_mut!(recv_fut);
+        assert_eq!(recv_fut.as_mut().poll(&mut cx), Poll::Pending);
+        assert_eq!(woken.load(Ordering::SeqCst), 1);
+        assert_eq!(Pin::new(&mut sink).poll_ready(&mut cx), Poll::Ready(Ok(())));
+        Pin::new(&mut sink).start_send(3).unwrap();
+        assert_eq!(Pin::new(&mut sink).poll_flush(&mut cx), Poll::Ready(Ok(())));
+        assert_eq!(recv_fut.poll(&mut cx), Poll::Ready(Ok(3)));
+    }
+
+    // Dropping the last receiver wakes a sink waiting for capacity.
+    {
+        let (tx, rx) = flume::bounded::<i32>(0);
+        let mut sink = tx.sink();
+        let (woken, waker) = counting_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        assert_eq!(Pin::new(&mut sink).poll_ready(&mut cx), Poll::Pending);
+        drop(rx);
+        assert_eq!(woken.load(Ordering::SeqCst), 1);
+        assert_eq!(Pin::new(&mut sink).poll_ready(&mut cx), Poll::Ready(Ok(())));
+        Pin::new(&mut sink).start_send(4).unwrap();
+        assert_eq!(
+            Pin::new(&mut sink).poll_flush(&mut cx),
+            Poll::Ready(Err(flume::SendError(4)))
+        );
+    }
+
+    // An unbounded channel is always ready.
+    {
+        let (tx, _rx) = flume::unbounded::<i32>();
+        let mut sink = tx.sink();
+        let (_woken, waker) = counting_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert_eq!(Pin::new(&mut sink).poll_ready(&mut cx), Poll::Ready(Ok(())));
+    }
+}
