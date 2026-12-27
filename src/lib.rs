@@ -960,8 +960,14 @@ impl<T> Receiver<T> {
             })
     }
 
-    /// Wait for an incoming value from the channel associated with this receiver, returning an
-    /// error if all senders have been dropped or the deadline has passed.
+    /// Receive a value, waiting until the deadline if necessary.
+    ///
+    /// The deadline limits waiting. An immediately available value is returned even if the
+    /// deadline has already passed. To stop processing a busy channel at a fixed time,
+    /// check the time before each call.
+    ///
+    /// If no value is available, returns [`RecvTimeoutError::Disconnected`] when all senders
+    /// have been dropped or [`RecvTimeoutError::Timeout`] when the deadline expires.
     pub fn recv_deadline(&self, deadline: Instant) -> Result<T, RecvTimeoutError> {
         self.recv_deadline_inner(Some(deadline))
     }
