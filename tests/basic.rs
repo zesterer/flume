@@ -94,6 +94,20 @@ fn recv_timeout() {
     assert!(Instant::now().duration_since(now) < max_error);
 }
 
+#[test]
+fn recv_deadline_already_elapsed() {
+    let (tx, rx) = unbounded();
+    let past = Instant::now() - Duration::from_secs(1);
+    tx.send(42).unwrap();
+    assert_eq!(rx.recv_deadline(past), Ok(42));
+    assert_eq!(rx.recv_deadline(past), Err(RecvTimeoutError::Timeout));
+
+    tx.send(43).unwrap();
+    drop(tx);
+    assert_eq!(rx.recv_deadline(past), Ok(43));
+    assert_eq!(rx.recv_deadline(past), Err(RecvTimeoutError::Disconnected));
+}
+
 #[cfg_attr(any(target_os = "macos", windows), ignore)] // FIXME #41
 #[test]
 fn recv_deadline() {
